@@ -1,7 +1,7 @@
 bl_info = {
     "name": "CS2 Retarget",
     "author": "Claude",
-    "version": (1, 1, 0),
+    "version": (1, 1, 1),
     "blender": (4, 0, 0),
     "location": "View3D > Barra lateral (N) > CS2 Retarget",
     "description": "Importa animações do CS2 (glTF, Temperance) e passa-as para outro esqueleto",
@@ -72,6 +72,24 @@ def child_key(key):
     return None
 
 
+def match_count(src, tgt):
+    keys = {key_of(b.name) for b in src.data.bones}
+    return sum(key_of(b.name) in keys for b in tgt.data.bones)
+
+
+def best_source(objects, tgt):
+    """O esqueleto animado que melhor corresponde ao corpo (não o da arma)."""
+    rigs = [o for o in objects if o.type == "ARMATURE" and o != tgt
+            and o.animation_data and o.animation_data.action]
+
+    def score(o):
+        return (match_count(o, tgt) if tgt else 0,
+                any(key_of(b.name) == "pelvis" for b in o.data.bones),
+                len(o.data.bones))
+
+    return max(rigs, key=score, default=None)
+
+
 # ------------------------------------------------------------
 # Propriedades
 # ------------------------------------------------------------
@@ -137,11 +155,12 @@ class CS2RT_OT_import(bpy.types.Operator, ImportHelper):
         if not rigs:
             self.report({"ERROR"}, "O ficheiro não trouxe nenhum esqueleto")
             return {"CANCELLED"}
-        rigs.sort(key=lambda o: bool(o.animation_data and o.animation_data.action), reverse=True)
         for rig in rigs:
             rig["cs2rt_fps"] = fps
-        context.scene.cs2rt.source = rigs[0]
-        self.report({"INFO"}, f"Importado: {rigs[0].name}")
+        st = context.scene.cs2rt
+        st.source = (best_source(rigs, st.target)
+                     or max(rigs, key=lambda o: len(o.data.bones)))
+        self.report({"INFO"}, f"Importado: {st.source.name}")
         return {"FINISHED"}
 
 
@@ -152,6 +171,13 @@ class CS2RT_OT_automap(bpy.types.Operator):
 
     def execute(self, context):
         st = context.scene.cs2rt
+        if st.target:
+            current = match_count(st.source, st.target) if st.source else 0
+            if current < 5:  # provavelmente ficou escolhido o esqueleto da arma
+                best = best_source(context.scene.objects, st.target)
+                if best and match_count(best, st.target) > current:
+                    st.source = best
+                    self.report({"WARNING"}, f"Animação CS2 mudada para '{best.name}'")
         if not st.source or not st.target or st.source == st.target:
             self.report({"ERROR"}, "Escolhe dois esqueletos diferentes")
             return {"CANCELLED"}

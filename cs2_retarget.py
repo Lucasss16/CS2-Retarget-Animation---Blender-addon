@@ -1,7 +1,7 @@
 bl_info = {
     "name": "CS2 Retarget",
     "author": "Claude",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Barra lateral (N) > CS2 Retarget",
     "description": "Importa animações do CS2 (glTF, Temperance) e passa-as para outro esqueleto",
@@ -99,6 +99,17 @@ class CS2RT_Settings(bpy.types.PropertyGroup):
     mute_constraints: BoolProperty(
         name="Desligar constraints nos ossos", default=True,
         description="IK e outras constraints sobrepõem-se à animação")
+    fps: IntProperty(
+        name="FPS da animação", default=30, min=1, max=240,
+        description="FPS usado na cena ao importar e ao ligar a animação")
+    weapon: PointerProperty(name="Arma / faca", type=bpy.types.Object)
+    weapon_bone: StringProperty(name="Osso", description="Vazio = usa o osso wpn")
+    weapon_snap: BoolProperty(
+        name="Encaixar no osso", default=True,
+        description="Desliga se já posicionaste a arma à mão")
+    weapon_tip: BoolProperty(
+        name="Apontar para wpnTip (faca)", default=False,
+        description="Roda a lâmina na direção do osso wpnTip")
 
 
 # ------------------------------------------------------------
@@ -114,6 +125,9 @@ class CS2RT_OT_import(bpy.types.Operator, ImportHelper):
 
     def execute(self, context):
         before = set(bpy.data.objects)
+        render = context.scene.render
+        fps = context.scene.cs2rt.fps
+        render.fps, render.fps_base = fps, 1.0   # antes de importar
         try:
             bpy.ops.import_scene.gltf(filepath=self.filepath, bone_heuristic="TEMPERANCE")
         except RuntimeError as err:
@@ -124,6 +138,8 @@ class CS2RT_OT_import(bpy.types.Operator, ImportHelper):
             self.report({"ERROR"}, "O ficheiro não trouxe nenhum esqueleto")
             return {"CANCELLED"}
         rigs.sort(key=lambda o: bool(o.animation_data and o.animation_data.action), reverse=True)
+        for rig in rigs:
+            rig["cs2rt_fps"] = fps
         context.scene.cs2rt.source = rigs[0]
         self.report({"INFO"}, f"Importado: {rigs[0].name}")
         return {"FINISHED"}
@@ -249,6 +265,12 @@ class CS2RT_OT_bake(bpy.types.Operator):
         old_frame = scene.frame_current
         start, end = (int(round(v)) for v in ad.action.frame_range)
         scene.frame_set(start)
+        render = scene.render
+        src_fps = src.get("cs2rt_fps") or render.fps / render.fps_base
+        src["cs2rt_fps"] = src_fps               # lembra para voltar a ligar
+        step = src_fps / st.fps                  # frames CS2 por frame final
+        last = start + int(round((end - start) / step))
+        render.fps, render.fps_base = st.fps, 1.0
 
         src_ref = src.matrix_world.copy()       # referência para o movimento do objeto
         tgt_mw = tgt.matrix_world.copy()
@@ -282,10 +304,11 @@ class CS2RT_OT_bake(bpy.types.Operator):
 
         previous = {}
         wm = context.window_manager
-        wm.progress_begin(start, end + 1)
+        wm.progress_begin(start, last + 1)
         try:
-            for f in range(start, end + 1):
-                scene.frame_set(f)
+            for f in range(start, last + 1):
+                t = min(start + (f - start) * step, end)
+                scene.frame_set(int(t), subframe=t - int(t))
                 src_mw = src.matrix_world.copy()
                 pose = {}
                 for bone in order:
@@ -358,9 +381,116 @@ class CS2RT_OT_bake(bpy.types.Operator):
         finally:
             wm.progress_end()
 
-        scene.frame_start, scene.frame_end = start, end
+        scene.frame_start, scene.frame_end = start, last
         scene.frame_set(old_frame)
-        self.report({"INFO"}, f"Criada a action '{action.name}' (frames {start}-{end})")
+        self.report({"INFO"}, f"Criada a action '{action.name}' (frames {start}-{last}, {st.fps} fps)")
+        return {"FINISHED"}
+
+
+def weapon_root(obj, rig):
+    """Objeto de topo da arma (ex.: o esqueleto por cima da malha)."""
+    while obj.parent and obj.parent != rig:
+        obj = obj.parent
+    return obj
+
+
+def find_bone(rig, key):
+    return next((b.name for b in rig.data.bones if key_of(b.name) == key), "")
+
+
+def release(obj):
+    world = obj.matrix_world.copy()
+    obj.parent = None
+    obj.matrix_world = world
+
+
+class CS2RT_OT_attach(bpy.types.Operator):
+    bl_idname = "cs2rt.attach"
+    bl_label = "Acoplar arma / faca"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        st = context.scene.cs2rt
+        rig = st.target
+        if not rig or not st.weapon or st.weapon == rig:
+            self.report({"ERROR"}, "Escolhe o personagem e a arma")
+            return {"CANCELLED"}
+        obj = weapon_root(st.weapon, rig)
+        if obj == rig:
+            self.report({"ERROR"}, "A arma não pode ser o próprio personagem")
+            return {"CANCELLED"}
+        bone = st.weapon_bone or find_bone(rig, "wpn")
+        if bone not in rig.data.bones:
+            self.report({"ERROR"}, "Osso não encontrado. Escolhe um no campo Osso")
+            return {"CANCELLED"}
+
+        if obj.parent:
+            release(obj)
+        for con in obj.constraints:
+            con.mute = True
+        context.view_layer.update()
+
+        pb = rig.pose.bones[bone]
+        bone_world = rig.matrix_world @ pb.matrix
+        world = obj.matrix_world.copy()
+
+        if st.weapon_snap:
+            _, rot, _ = bone_world.decompose()
+            scale = world.to_scale()
+            world = Matrix.LocRotScale(bone_world.translation, rot, scale)
+            # se a arma tiver o seu próprio osso wpn, alinha os dois
+            if obj.type == "ARMATURE" and find_bone(obj, "wpn"):
+                own = obj.data.bones[find_bone(obj, "wpn")].matrix_local
+                own = Matrix.Diagonal((*scale, 1)) @ own
+                loc, own_rot, _ = own.decompose()
+                own = Matrix.LocRotScale(loc, own_rot, None)
+                world = (Matrix.LocRotScale(bone_world.translation, rot, None)
+                         @ own.inverted() @ Matrix.Diagonal((*scale, 1)))
+
+        if st.weapon_tip:
+            tip = find_bone(rig, "wpntip")
+            meshes = [o for o in (obj, *obj.children_recursive) if o.type == "MESH"]
+            if not tip or not meshes:
+                self.report({"WARNING"}, "Sem osso wpnTip ou sem malha: lâmina não rodada")
+            else:
+                inv = obj.matrix_world.inverted()
+                points = [inv @ o.matrix_world @ Vector(c) for o in meshes for c in o.bound_box]
+                centre = sum(points, Vector()) / len(points)
+                origin = bone_world.translation
+                blade = world @ centre - origin
+                wanted = rig.matrix_world @ rig.pose.bones[tip].head - origin
+                if blade.length > 1e-6 and wanted.length > 1e-6:
+                    turn = blade.rotation_difference(wanted).to_matrix().to_4x4()
+                    world = (Matrix.Translation(origin) @ turn
+                             @ Matrix.Translation(-origin) @ world)
+
+        obj.parent = rig
+        obj.parent_type = "BONE"
+        obj.parent_bone = bone
+        obj.matrix_parent_inverse = Matrix()
+        # o Blender prende o objeto à cauda (tail) do osso
+        parent_world = bone_world @ Matrix.Translation((0, pb.bone.length, 0))
+        obj.matrix_basis = parent_world.inverted() @ world
+
+        if obj.animation_data and obj.animation_data.action:
+            self.report({"WARNING"}, "A arma tem animação própria, que pode afastá-la da mão")
+        else:
+            self.report({"INFO"}, f"'{obj.name}' acoplada a '{bone}'")
+        return {"FINISHED"}
+
+
+class CS2RT_OT_detach(bpy.types.Operator):
+    bl_idname = "cs2rt.detach"
+    bl_label = "Soltar arma"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        st = context.scene.cs2rt
+        if not st.weapon:
+            return {"CANCELLED"}
+        obj = weapon_root(st.weapon, st.target)
+        context.view_layer.update()
+        release(obj)
         return {"FINISHED"}
 
 
@@ -387,6 +517,7 @@ class CS2RT_PT_panel(bpy.types.Panel):
     def draw(self, context):
         st = context.scene.cs2rt
         col = self.layout.column()
+        col.prop(st, "fps")
         col.operator("cs2rt.import_anim", text="1. Importar animação (.gltf)", icon="IMPORT")
         col.prop(st, "source")
         col.prop(st, "target")
@@ -402,9 +533,20 @@ class CS2RT_PT_panel(bpy.types.Panel):
         row.scale_y = 1.5
         row.operator("cs2rt.bake", text="3. Ligar animação", icon="PLAY")
 
+        box = self.layout.box().column()
+        box.label(text="4. Arma / faca")
+        box.prop(st, "weapon")
+        if st.target:
+            box.prop_search(st, "weapon_bone", st.target.data, "bones")
+        box.prop(st, "weapon_snap")
+        box.prop(st, "weapon_tip")
+        row = box.row(align=True)
+        row.operator("cs2rt.attach", text="Acoplar", icon="LINKED")
+        row.operator("cs2rt.detach", text="Soltar", icon="UNLINKED")
+
 
 CLASSES = (CS2RT_Pair, CS2RT_Settings, CS2RT_OT_import, CS2RT_OT_automap,
-           CS2RT_OT_bake, CS2RT_UL_pairs, CS2RT_PT_panel)
+           CS2RT_OT_bake, CS2RT_OT_attach, CS2RT_OT_detach, CS2RT_UL_pairs, CS2RT_PT_panel)
 
 
 def register():

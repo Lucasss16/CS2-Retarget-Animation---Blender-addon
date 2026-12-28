@@ -1,7 +1,7 @@
 bl_info = {
     "name": "CS2 Retarget",
     "author": "Claude",
-    "version": (1, 1, 1),
+    "version": (1, 2, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Barra lateral (N) > CS2 Retarget",
     "description": "Importa animações do CS2 (glTF, Temperance) e passa-as para outro esqueleto",
@@ -310,10 +310,12 @@ class CS2RT_OT_bake(bpy.types.Operator):
         hand = by_key.get("handr")
         weapon = by_key.get("wpn") if st.weapon_follow and hand else None
         moving = {by_key[k] for k in ("rootmotion", "root", "pelvis", "wpn") if k in by_key}
+        guns = {t for k, t in by_key.items() if k.startswith("wpn")} if weapon else set()
+        moving |= guns
 
         order = hierarchy(tgt)
         if weapon:  # a arma é calculada depois da mão
-            late = {weapon} | {c.name for c in tgt.data.bones[weapon].children_recursive}
+            late = guns | {c.name for n in guns for c in tgt.data.bones[n].children_recursive}
             order.sort(key=lambda b: b.name in late)
 
         if st.mute_constraints:
@@ -362,7 +364,7 @@ class CS2RT_OT_bake(bpy.types.Operator):
                     rot = tgt_rot.inverted() @ rot_w
 
                     loc = default.to_translation()
-                    if bone.name == weapon:
+                    if bone.name in guns:
                         s_hand = src_mw @ src.pose.bones[mapping[hand]].matrix
                         offset = align @ (s_pose.translation - s_hand.translation) * ratio
                         hand_w = tgt_mw @ pose[hand].translation
@@ -428,6 +430,78 @@ def release(obj):
     world = obj.matrix_world.copy()
     obj.parent = None
     obj.matrix_world = world
+
+
+def missing_weapon_bones(src, tgt):
+    """Ossos wpn* da animação CS2 que o personagem não tem (pais primeiro)."""
+    have = {key_of(b.name) for b in tgt.data.bones}
+    return [b.name for b in hierarchy(src)
+            if key_of(b.name).startswith("wpn") and key_of(b.name) not in have]
+
+
+class CS2RT_OT_make_bones(bpy.types.Operator):
+    bl_idname = "cs2rt.make_bones"
+    bl_label = "Criar ossos de arma / faca"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        st = context.scene.cs2rt
+        src, tgt = st.source, st.target
+        if not src or not tgt or src == tgt:
+            self.report({"ERROR"}, "Escolhe a animação CS2 e o personagem")
+            return {"CANCELLED"}
+        names = missing_weapon_bones(src, tgt)
+        if not names:
+            self.report({"INFO"}, "Não falta nenhum osso de arma")
+            return {"CANCELLED"}
+        mapping = {p.target: p.source for p in st.pairs
+                   if p.source in src.data.bones and p.target in tgt.data.bones}
+        s_hand = next((b.name for b in src.data.bones if key_of(b.name) == "handr"), "")
+        t_hand = find_bone(tgt, "handr")
+        if not s_hand or not t_hand:
+            self.report({"ERROR"}, "Não encontro a mão direita nos dois esqueletos")
+            return {"CANCELLED"}
+
+        align = alignment(src, tgt, mapping)
+        ratio = size_ratio(src, tgt, mapping)
+        sm, tm = src.matrix_world.copy(), tgt.matrix_world.copy()
+        inv, rot_inv = tm.inverted(), tm.to_quaternion().inverted()
+        hand_src = sm @ src.data.bones[s_hand].head_local
+        hand_tgt = tm @ tgt.data.bones[t_hand].head_local
+
+        plan = []
+        for name in names:
+            b = src.data.bones[name]
+            pos = hand_tgt + align @ (sm @ b.head_local - hand_src) * ratio
+            rot = rot_inv @ align @ (sm @ b.matrix_local).to_quaternion()
+            length = max(b.length * sm.to_scale().x * ratio, 0.02) / tm.to_scale().x
+            parent = b.parent.name if b.parent else ""
+            plan.append((name, parent, Matrix.LocRotScale(inv @ pos, rot, None), length))
+
+        if context.object and context.object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        context.view_layer.objects.active = tgt
+        bpy.ops.object.mode_set(mode="EDIT")
+        edit = tgt.data.edit_bones
+        created = {}
+        for name, parent, matrix, length in plan:
+            bone = edit.new(name)
+            bone.head, bone.tail = (0, 0, 0), (0, length, 0)
+            bone.matrix = matrix
+            bone.use_deform = False
+            if parent:
+                p_name = created.get(parent) or next(
+                    (e.name for e in edit if key_of(e.name) == key_of(parent)), "")
+                bone.parent = edit.get(p_name)
+            created[name] = bone.name
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+        for s_name, t_name in created.items():
+            pair = next((p for p in st.pairs if p.target == t_name), None) or st.pairs.add()
+            pair.target, pair.source = t_name, s_name
+        st.weapon_bone = find_bone(tgt, "wpn")
+        self.report({"INFO"}, f"{len(created)} ossos criados. Carrega em 'Ligar animação'")
+        return {"FINISHED"}
 
 
 class CS2RT_OT_attach(bpy.types.Operator):
@@ -561,6 +635,12 @@ class CS2RT_PT_panel(bpy.types.Panel):
 
         box = self.layout.box().column()
         box.label(text="4. Arma / faca")
+        if st.source and st.target:
+            n = len(missing_weapon_bones(st.source, st.target))
+            box.label(text=f"Ossos de arma em falta: {n}", icon="ERROR" if n else "CHECKMARK")
+            if n:
+                box.operator("cs2rt.make_bones", text="Criar esqueleto de arma / faca",
+                             icon="BONE_DATA")
         box.prop(st, "weapon")
         if st.target:
             box.prop_search(st, "weapon_bone", st.target.data, "bones")
@@ -572,7 +652,7 @@ class CS2RT_PT_panel(bpy.types.Panel):
 
 
 CLASSES = (CS2RT_Pair, CS2RT_Settings, CS2RT_OT_import, CS2RT_OT_automap,
-           CS2RT_OT_bake, CS2RT_OT_attach, CS2RT_OT_detach, CS2RT_UL_pairs, CS2RT_PT_panel)
+           CS2RT_OT_bake, CS2RT_OT_make_bones, CS2RT_OT_attach, CS2RT_OT_detach, CS2RT_UL_pairs, CS2RT_PT_panel)
 
 
 def register():
